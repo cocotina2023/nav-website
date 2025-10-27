@@ -14,7 +14,8 @@ const DEFAULT_SCHEMA = `PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT UNIQUE NOT NULL,
-  password TEXT NOT NULL
+  password TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'user'
 );
 
 CREATE TABLE IF NOT EXISTS menus (
@@ -118,6 +119,19 @@ INSERT INTO friend_links (name, url, logo, order_index)
 SELECT 'Nav 示例', 'https://nav.example.com', NULL, 0
 WHERE NOT EXISTS (SELECT 1 FROM friend_links WHERE url = 'https://nav.example.com');
 `;
+
+const DEFAULT_MENUS = [
+  { name: '快速入口', icon: 'mdi-flash', order_index: 0 },
+  { name: '常用工具', icon: 'mdi-tools', order_index: 1 },
+  { name: 'github', icon: 'mdi-github', order_index: 2 },
+  { name: '影视娱乐', icon: null, order_index: 3 },
+  { name: '人工智能', icon: null, order_index: 4 },
+  { name: '云计算/运维', icon: null, order_index: 5 },
+  { name: '通用软件', icon: null, order_index: 6 },
+  { name: 'Mac 软件', icon: null, order_index: 7 },
+  { name: 'Windows 软件', icon: null, order_index: 8 },
+  { name: '家', icon: null, order_index: 9 },
+];
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -269,9 +283,22 @@ function verifyTables(callback) {
 }
 
 function finalizeInitialization() {
-  migrateLegacyFriendLinks(() => {
-    console.log('✅ 数据库表结构已初始化');
-    ensureDefaultAdmin();
+  ensureUserRoleColumn((roleErr) => {
+    if (roleErr) {
+      console.error('❌ 用户角色字段校验失败:', roleErr.message || roleErr);
+      return;
+    }
+
+    migrateLegacyFriendLinks(() => {
+      ensureDefaultMenus((menuErr) => {
+        if (menuErr) {
+          console.warn('⚠️ 默认分类校验失败:', menuErr.message || menuErr);
+        }
+
+        console.log('✅ 数据库表结构已初始化');
+        ensureDefaultAdmin();
+      });
+    });
   });
 }
 
@@ -343,11 +370,91 @@ function migrateLegacyFriendLinks(done) {
   });
 }
 
+function ensureUserRoleColumn(callback = () => {}) {
+  db.all("PRAGMA table_info('users')", (err, columns) => {
+    if (err) {
+      console.error('❌ 无法检查 users 表结构:', err.message);
+      callback(err);
+      return;
+    }
+
+    const hasRoleColumn = Array.isArray(columns) && columns.some((column) => column.name === 'role');
+    if (hasRoleColumn) {
+      callback(null);
+      return;
+    }
+
+    console.log('🛠  检测到 users 表缺少 role 字段，正在自动迁移...');
+    db.run("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'", (alterErr) => {
+      if (alterErr) {
+        console.error('❌ 添加 role 字段失败:', alterErr.message);
+        callback(alterErr);
+        return;
+      }
+
+      console.log('✅ users 表已添加 role 字段');
+      callback(null);
+    });
+  });
+}
+
+function ensureDefaultMenus(callback = () => {}) {
+  const menus = DEFAULT_MENUS.slice();
+
+  const processMenu = (index) => {
+    if (index >= menus.length) {
+      callback(null);
+      return;
+    }
+
+    const menu = menus[index];
+    db.get('SELECT id, icon FROM menus WHERE name = ?', [menu.name], (err, row) => {
+      if (err) {
+        console.error('❌ 检查默认分类失败:', err.message);
+        callback(err);
+        return;
+      }
+
+      if (!row) {
+        db.run(
+          'INSERT INTO menus (name, icon, order_index) VALUES (?, ?, ?)',
+          [menu.name, menu.icon, menu.order_index],
+          (insertErr) => {
+            if (insertErr) {
+              console.error(`❌ 插入默认分类失败 (${menu.name}):`, insertErr.message);
+              callback(insertErr);
+              return;
+            }
+
+            console.log(`✅ 已插入默认分类: ${menu.name}`);
+            processMenu(index + 1);
+          }
+        );
+        return;
+      }
+
+      if (!row.icon && menu.icon) {
+        db.run('UPDATE menus SET icon = ? WHERE id = ?', [menu.icon, row.id], (updateErr) => {
+          if (updateErr) {
+            console.warn(`⚠️ 更新默认分类图标失败 (${menu.name}):`, updateErr.message);
+          }
+          processMenu(index + 1);
+        });
+        return;
+      }
+
+      processMenu(index + 1);
+    });
+  };
+
+  processMenu(0);
+}
+
 function ensureDefaultAdmin() {
   const adminUsername = process.env.ADMIN_USERNAME || 'admin';
   const adminPassword = process.env.ADMIN_PASSWORD || '123456';
 
-  db.get('SELECT id FROM users WHERE username = ?', [adminUsername], (err, row) => {
+  db.get('SELECT id, role FROM users WHERE username = ?', [adminUsername], (err, row) => {
     if (err) {
       console.error('❌ 检查管理员用户失败:', err.message);
       return;
@@ -356,8 +463,8 @@ function ensureDefaultAdmin() {
     if (!row) {
       const hashedPassword = bcrypt.hashSync(adminPassword, 10);
       db.run(
-        'INSERT INTO users (username, password) VALUES (?, ?)',
-        [adminUsername, hashedPassword],
+        'INSERT INTO users (username, password, role) VALUES (?, ?, ?)',
+        [adminUsername, hashedPassword, 'admin'],
         function (insertErr) {
           if (insertErr) {
             console.error('❌ 创建管理员用户失败:', insertErr.message);
@@ -368,8 +475,20 @@ function ensureDefaultAdmin() {
           }
         }
       );
-    } else {
-      console.log('✅ 管理员用户已存在');
+      return;
     }
+
+    if (row.role !== 'admin') {
+      db.run('UPDATE users SET role = ? WHERE id = ?', ['admin', row.id], (updateErr) => {
+        if (updateErr) {
+          console.error('❌ 同步默认管理员角色失败:', updateErr.message);
+          return;
+        }
+        console.log('✅ 默认管理员角色已同步为 admin');
+      });
+      return;
+    }
+
+    console.log('✅ 管理员用户已存在');
   });
 }
