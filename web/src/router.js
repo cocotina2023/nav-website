@@ -6,23 +6,85 @@ import CardManage from './views/admin/CardManage.vue';
 import AdManage from './views/admin/AdManage.vue';
 import FriendLinkManage from './views/admin/FriendLinkManage.vue';
 import UserManage from './views/admin/UserManage.vue';
+import Login from './views/Login.vue';
+import { useAuthStore } from './stores/auth.js';
+import { hasToken } from './utils/auth.js';
 
 const routes = [
-  { path: '/', component: Home },
+  { path: '/', name: 'home', component: Home },
+  { path: '/login', name: 'login', component: Login, meta: { public: true } },
   {
     path: '/admin',
     component: Admin,
+    meta: { requiresAuth: true, requiresAdmin: true },
     children: [
-      { path: 'menu', component: MenuManage },
-      { path: 'card', component: CardManage },
-      { path: 'ad', component: AdManage },
-      { path: 'friend', component: FriendLinkManage },
-      { path: 'user', component: UserManage }
-    ]
-  }
+      { path: '', redirect: '/admin/menu' },
+      { path: 'menu', name: 'admin-menu', component: MenuManage, meta: { requiresAuth: true, requiresAdmin: true } },
+      { path: 'card', name: 'admin-card', component: CardManage, meta: { requiresAuth: true, requiresAdmin: true } },
+      { path: 'ad', name: 'admin-ad', component: AdManage, meta: { requiresAuth: true, requiresAdmin: true } },
+      { path: 'friend', name: 'admin-friend', component: FriendLinkManage, meta: { requiresAuth: true, requiresAdmin: true } },
+      { path: 'user', name: 'admin-user', component: UserManage, meta: { requiresAuth: true, requiresAdmin: true } },
+    ],
+  },
+  { path: '/:pathMatch(.*)*', redirect: '/' },
 ];
 
-export default createRouter({
+const router = createRouter({
   history: createWebHistory(),
-  routes
+  routes,
 });
+
+router.beforeEach(async (to) => {
+  const authStore = useAuthStore();
+  const tokenExists = hasToken();
+
+  if (to.meta?.requiresAuth || to.meta?.requiresAdmin) {
+    if (!tokenExists) {
+      authStore.logout();
+      return {
+        path: '/login',
+        query: to.fullPath ? { redirect: to.fullPath } : undefined,
+      };
+    }
+
+    try {
+      const user = authStore.state.user || (await authStore.fetchProfile());
+      if (!user) {
+        return {
+          path: '/login',
+          query: to.fullPath ? { redirect: to.fullPath } : undefined,
+        };
+      }
+
+      if (to.meta?.requiresAdmin && user.role !== 'admin') {
+        return { path: '/' };
+      }
+    } catch (error) {
+      authStore.logout();
+      return {
+        path: '/login',
+        query: to.fullPath ? { redirect: to.fullPath } : undefined,
+      };
+    }
+  }
+
+  if (to.path === '/login' && tokenExists) {
+    try {
+      const user = authStore.state.user || (await authStore.fetchProfile());
+      const redirectTarget = typeof to.query?.redirect === 'string' ? to.query.redirect : null;
+      if (user?.role === 'admin') {
+        return { path: redirectTarget || '/admin/menu' };
+      }
+      if (redirectTarget && !redirectTarget.startsWith('/admin')) {
+        return { path: redirectTarget };
+      }
+      return { path: '/' };
+    } catch (error) {
+      authStore.logout();
+    }
+  }
+
+  return true;
+});
+
+export default router;
